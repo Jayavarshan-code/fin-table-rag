@@ -115,3 +115,14 @@ def test_the_verifier_catches_a_value_that_is_not_the_cited_fact(facts):
     assert any("is for" in p for p in tablerag.verify(facts, "ALP", plan, wrong_period))
     ghost = {"value_usd": 1.0, "evidence": [{"fact": 999999, "period_end": "2025-09-30"}]}
     assert any("does not exist" in p for p in tablerag.verify(facts, "ALP", plan, ghost))
+
+
+def test_net_income_means_the_parents_figure_unless_minority_interests_are_mentioned(tmp_path):
+    both = FACTS + [fact("us-gaap:NetIncomeLoss", 90e6, FY25, label="Net income attributable to Alpha"),
+                    fact("us-gaap:NetIncomeLoss", 55e6, FY24, label="Net income attributable to Alpha")]
+    conn = store.connect(tmp_path / "b.db")
+    store.add_filing(conn, accession="0000000001-25-000001", cik="1", ticker="ALP", company="ALPHA CORP", source="x", facts=both)
+    f = Facts(conn)
+    plan = {"kind": "lookup", "items": ["net income"], "period": "latest"}
+    assert ask(f, "Alpha's net income?", plan, "ProfitLoss")[0]["value_usd"] == 90e6
+    assert ask(f, "Alpha's net income including noncontrolling interests?", plan, "ProfitLoss")[0]["value_usd"] == 100e6

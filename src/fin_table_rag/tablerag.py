@@ -203,6 +203,20 @@ def exact_label_matches(cands: list[Concept], phrase: str) -> list[Concept]:
     return out
 
 
+# "Net income" and "equity" mean the parent company's figure unless the question says otherwise; each of these concepts is the
+# version that includes minority (noncontrolling) interests, and the value is its parent-only sibling.
+PARENT_ONLY = {
+    "us-gaap:ProfitLoss": "us-gaap:NetIncomeLoss",
+    "us-gaap:StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest": "us-gaap:StockholdersEquity",
+}
+MINORITY_RE = re.compile(r"noncontrolling|non-controlling|minority|consolidated and affiliated|including", re.I)
+
+
+def prefer_parent(concepts: dict[str, Concept], pick: Concept, question: str) -> Concept:
+    sibling = concepts.get(PARENT_ONLY.get(pick.name, ""))
+    return sibling if sibling is not None and sibling.series and not MINORITY_RE.search(question) else pick
+
+
 def describe(i: int, c: Concept) -> str:
     end = max(c.series)
     labels = "; ".join(f'"{l}"' for l, _ in c.labels.most_common(3)) or "(no row label)"
@@ -408,7 +422,10 @@ def answer(question: str, facts: Facts, chat) -> tuple[dict, dict]:
         if pick is None:
             trace["candidates"] = shown
             return refuse(f"no reported figure is exactly '{phrase}'", trace)
-        chosen.append(pick)
+        better = prefer_parent(concepts, pick, question)
+        if better is not pick:
+            trace.setdefault("parent_only", []).append(f"{pick.name} -> {better.name}")
+        chosen.append(better)
     trace["candidates"], trace["chosen"] = shown, [c.name for c in chosen]
     reply, why = build_reply(facts, ticker, plan, question, chosen)
     if why:
