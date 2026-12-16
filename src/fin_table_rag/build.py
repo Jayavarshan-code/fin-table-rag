@@ -12,7 +12,7 @@ from . import store
 from .ixbrl import parse_filing
 
 DEFAULT_RAW = Path(os.environ.get("FIN_RAW_DIR", r"C:\Users\varshan\sec-risk-diff\data\raw"))
-DEFAULT_TICKERS = ["AAPL", "MSFT", "NVDA", "JPM", "GS", "KO", "WMT", "PFE", "DUK", "CAT"]
+DEFAULT_TICKERS = ["AAPL", "MSFT", "NVDA", "JPM", "GS", "KO", "WMT", "PFE", "DUK", "CAT", "PLD", "NFLX"]
 
 
 def company_dirs(raw: Path) -> dict[str, tuple[Path, dict]]:
