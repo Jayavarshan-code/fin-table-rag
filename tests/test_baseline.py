@@ -156,5 +156,5 @@ def test_the_colab_notebook_is_valid_and_holds_no_token():
     from pathlib import Path
     nb = json.loads((Path(__file__).parent.parent / "colab" / "ollama_server.ipynb").read_text(encoding="utf-8"))
     code = "\n".join("".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code")
-    assert nb["nbformat"] == 4 and "ollama serve" in code and "userdata.get(\"NGROK_TOKEN\")" in code
+    assert nb["nbformat"] == 4 and '["ollama", "serve"]' in code and "userdata.get(\"NGROK_TOKEN\")" in code
     assert "set_auth_token(\"" not in code and "2" * 20 not in code          # the token is read from Colab Secrets, never written here
