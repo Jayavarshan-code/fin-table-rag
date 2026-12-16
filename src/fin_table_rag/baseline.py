@@ -57,6 +57,8 @@ class Index:
             say(f"  {ticker}: {len(items)} chunks")
 
     def search(self, ticker: str, query_vec: np.ndarray, k: int = K) -> list[tuple[str, str, float]]:
+        if ticker not in self.vectors:       # a company that is not in the filings: nothing to retrieve
+            return []
         q = query_vec / np.linalg.norm(query_vec)
         sims = self.vectors[ticker] @ q
         top = np.argsort(-sims)[:k]

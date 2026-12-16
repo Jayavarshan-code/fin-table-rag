@@ -1,0 +1,117 @@
+import json
+
+import pytest
+
+from fin_table_rag import store, tablerag
+from fin_table_rag.ixbrl import Fact, Period
+from fin_table_rag.tablerag import Facts
+
+FY25, FY24 = ("2024-10-01", "2025-09-30"), ("2023-10-01", "2024-09-30")
+
+
+def fact(concept, value, period, *, label="row", dims=(), unit="iso4217:USD", eid=None):
+    start, end = period if isinstance(period, tuple) else (None, period)
+    return Fact(eid or f"{concept}{end}{value}", concept, value, str(value), 6, None, unit,
+                Period("duration" if start else "instant", start, end), dims, 0, label, "Statements")
+
+
+FACTS = [
+    fact("us-gaap:Revenues", 1000e6, FY25, label="Total net sales"), fact("us-gaap:Revenues", 800e6, FY24, label="Total net sales"),
+    fact("us-gaap:ProfitLoss", 100e6, FY25, label="Net income"), fact("us-gaap:ProfitLoss", 60e6, FY24, label="Net income"),
+    fact("us-gaap:IncomeTaxesPaidNet", 9e6, FY25, label="Income taxes paid, net"),
+    fact("us-gaap:Assets", 5000e6, "2025-09-30", label="Total assets"),
+    fact("us-gaap:Revenues", 300e6, FY25, label="Europe", dims=(("a:Axis", "m:Europe"),)),
+    fact("us-gaap:Revenues", 250e6, ("2024-10-01", "2025-03-31"), label="Six months"),
+]
+
+
+@pytest.fixture
+def facts(tmp_path):
+    conn = store.connect(tmp_path / "t.db")
+    store.add_filing(conn, accession="0000000001-25-000001", cik="1", ticker="ALP", company="ALPHA CORP", source="x", facts=FACTS)
+    return Facts(conn)
+
+
+class Scripted:
+    """Stands in for the model: a fixed plan, and a choice by concept name."""
+    def __init__(self, plan, pick):
+        self.plan, self.picks, self.calls = plan, ([pick] if isinstance(pick, str) else list(pick)), 0
+
+    def complete(self, system, user):
+        self.calls += 1
+        if system == tablerag.PLAN_SYSTEM:
+            return json.dumps(self.plan)
+        pick = self.picks.pop(0)
+        for line in user.splitlines():
+            if line[:2].rstrip(".").isdigit() and pick in line:
+                return json.dumps({"choice": int(line.split(".")[0])})
+        return json.dumps({"choice": None})
+
+
+def ask(facts, question, plan, pick):
+    return tablerag.answer(question, facts, Scripted(plan, pick))
+
+
+def test_the_company_is_found_by_name_or_ticker_and_unknown_ones_are_not(facts):
+    assert tablerag.resolve_company(facts, "What was Alpha's revenue?")[0] == "ALP"
+    assert tablerag.resolve_company(facts, "ALP revenue?")[0] == "ALP"
+    assert tablerag.resolve_company(facts, "What was Tesla's revenue?") is None
+
+
+def test_dates_in_a_question_are_read_by_code():
+    assert tablerag.dates_in("between September 27, 2025 and September 26, 2026?") == ["2025-09-27", "2026-09-26"]
+
+
+def test_only_company_wide_annual_figures_are_candidates(facts):
+    c = facts.concepts("ALP")["us-gaap:Revenues"]
+    assert set(c.series) == {"2025-09-30", "2024-09-30"} and c.series["2025-09-30"][0] == 1000e6
+
+
+def test_ranking_finds_revenue_by_its_row_label_and_net_income_by_a_synonym(facts):
+    cs = facts.concepts("ALP")
+    assert tablerag.rank_concepts(cs, "revenue")[0].name == "us-gaap:Revenues"
+    assert tablerag.rank_concepts(cs, "net income")[0].name == "us-gaap:ProfitLoss"      # ProfitLoss: profit is a synonym of income
+    assert tablerag.rank_concepts(cs, "total assets")[0].name == "us-gaap:Assets"
+
+
+def test_lookup_gives_dollars_exactly_and_cites_the_fact(facts):
+    reply, trace = ask(facts, "What was Alpha's revenue in its latest fiscal year?",
+                       {"kind": "lookup", "items": ["revenue"], "period": "latest"}, "Revenues")
+    assert reply["value_usd"] == 1000e6 and trace["verified"] and reply["evidence"][0]["row_label"] == "Total net sales"
+    assert "$1.00 billion" in reply["quote"]
+
+
+def test_change_is_computed_by_code_and_the_prior_year_lookup_uses_the_earlier_value(facts):
+    reply, _ = ask(facts, "How did Alpha's net income change?", {"kind": "change", "items": ["net income"], "period": "latest"}, "ProfitLoss")
+    assert (reply["value_usd"], reply["previous_value_usd"]) == (100e6, 60e6) and reply["percent_change"] == pytest.approx(66.6667, abs=1e-3)
+    prior, _ = ask(facts, "What was Alpha's net income the year before that?",
+                   {"kind": "lookup", "items": ["net income"], "period": "prior"}, "ProfitLoss")
+    assert prior["value_usd"] == 60e6
+
+
+def test_ratio_divides_the_two_chosen_figures(facts):
+    reply, _ = ask(facts, "Alpha's net margin?", {"kind": "ratio", "items": ["net income", "revenue"], "period": "latest"}, ["ProfitLoss", "Revenues"])
+    assert reply["ratio"] == pytest.approx(0.1) and len(reply["evidence"]) == 2
+
+
+def test_refuses_unknown_company_missing_period_future_and_no_matching_line_item(facts):
+    plan = {"kind": "lookup", "items": ["revenue"], "period": "latest"}
+    assert ask(facts, "What was Tesla's revenue?", plan, "Revenues")[0]["answerable"] is False
+    assert ask(facts, "Alpha's revenue for the fiscal year ended September 30, 2031?", plan, "Revenues")[1]["refusal"].startswith("no figure for 2031")
+    assert ask(facts, "What was Alpha's revenue in fiscal 1998?", {**plan, "period": "explicit", "fiscal_year": 1998}, "Revenues")[0]["answerable"] is False
+    assert ask(facts, "What will Alpha's revenue be?", {**plan, "future": True}, "Revenues")[1]["refusal"] == "the question asks about the future"
+    assert ask(facts, "Alpha's gross profit?", {**plan, "items": ["gross profit"]}, "GrossProfit")[0]["answerable"] is False
+
+
+def test_the_verifier_catches_a_value_that_is_not_the_cited_fact(facts):
+    plan = {"kind": "lookup", "items": ["revenue"]}
+    good, _ = ask(facts, "Alpha revenue?", {**plan, "period": "latest"}, "Revenues")
+    assert tablerag.verify(facts, "ALP", plan, json.loads(json.dumps(good))) == []
+    bad = json.loads(json.dumps(good))
+    bad["value_usd"] = 1000.0     # the "in millions" slip
+    assert any("does not equal" in p for p in tablerag.verify(facts, "ALP", plan, bad))
+    wrong_period = json.loads(json.dumps(good))
+    wrong_period["evidence"][0]["period_end"] = "2024-09-30"
+    assert any("is for" in p for p in tablerag.verify(facts, "ALP", plan, wrong_period))
+    ghost = {"value_usd": 1.0, "evidence": [{"fact": 999999, "period_end": "2025-09-30"}]}
+    assert any("does not exist" in p for p in tablerag.verify(facts, "ALP", plan, ghost))
