@@ -1,0 +1,15 @@
+[project]
+name = "fin-table-rag"
+version = "0.1.0"
+description = "Table-aware RAG over SEC filings: exact numbers from inline XBRL, verified answers"
+requires-python = ">=3.11"
+dependencies = ["lxml>=5"]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
