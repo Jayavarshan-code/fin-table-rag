@@ -59,14 +59,20 @@ def _is_year(start: str, end: str) -> bool:
 def _entity_wide(conn: sqlite3.Connection, ticker: str, concept: str, kind: str) -> dict[str, tuple[float, int, str | None]]:
     """period end -> (value, scale, period start) for the company-wide figure; annual durations only."""
     rows = conn.execute(
-        "SELECT u.period_end, u.value, u.scale, u.period_start FROM unique_facts u JOIN filings f USING(accession)"
+        "SELECT u.period_end, u.value, u.scale, u.period_start, u.accession FROM unique_facts u JOIN filings f USING(accession)"
         " WHERE f.ticker = ? AND u.concept = ? AND u.has_dimensions = 0 AND u.period_kind = ? AND u.unit = 'iso4217:USD'",
         (ticker, concept, kind)).fetchall()
     out: dict[str, tuple[float, int, str | None]] = {}
-    for end, value, scale, start in rows:
+    newest: dict[str, tuple] = {}
+    for end, value, scale, start, accession in rows:
         if kind == "duration" and not _is_year(start, end):
             continue
-        out.setdefault(end, (value, scale, start))
+        # a company may restate an earlier year in its newer filing: the newest filing's figure is the answer
+        parts = accession.split("-")
+        key = (parts[1], parts[2]) if len(parts) == 3 else (accession,)
+        if end not in newest or key > newest[end]:
+            newest[end] = key
+            out[end] = (value, scale, start)
     return out
 
 

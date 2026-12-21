@@ -35,13 +35,14 @@ def facts(tmp_path):
 class Scripted:
     """Stands in for the model: a fixed plan, and a choice by concept name."""
     def __init__(self, plan, pick):
-        self.plan, self.picks, self.calls = plan, ([pick] if isinstance(pick, str) else list(pick)), 0
+        picks = [pick] if isinstance(pick, str) else list(pick)
+        self.plan, self.picks, self.calls = plan, [p for p in picks for _ in (0, 1)], 0     # each pick is asked twice (consistency check)
 
     def complete(self, system, user):
         self.calls += 1
         if system == tablerag.PLAN_SYSTEM:
             return json.dumps(self.plan)
-        pick = self.picks.pop(0)
+        pick = self.picks.pop(0) if len(self.picks) > 1 else self.picks[0]
         for line in user.splitlines():
             if line[:2].rstrip(".").isdigit() and pick in line:
                 return json.dumps({"choice": int(line.split(".")[0])})
@@ -143,3 +144,52 @@ def test_a_figure_that_lacks_a_word_of_the_line_item_is_not_accepted(facts):
     plan = {"kind": "lookup", "items": ["gross profit"], "period": "latest"}
     assert ask(facts, "Alpha's gross profit?", plan, "ProfitLoss")[1]["refusal"] == "no reported figure is exactly 'gross profit'"
     assert tablerag.grounded(facts.concepts("ALP")["us-gaap:Revenues"], "revenue")
+
+
+def test_balance_items_are_never_offered_a_flow_and_look_alike_totals_are_dropped(tmp_path):
+    more = FACTS + [
+        fact("us-gaap:CashAndCashEquivalentsAtCarryingValue", 300e6, "2025-09-30", label="Cash and cash equivalents"),
+        fact("us-gaap:CashCashEquivalentsPeriodIncreaseDecrease", 20e6, FY25, label="Net increase in cash"),
+        fact("us-gaap:StockholdersEquity", 2000e6, "2025-09-30", label="Total stockholders equity"),
+        fact("us-gaap:LiabilitiesAndStockholdersEquity", 5000e6, "2025-09-30", label="Total liabilities and equity")]
+    conn = store.connect(tmp_path / "d.db")
+    store.add_filing(conn, accession="0000000001-25-000001", cik="1", ticker="ALP", company="ALPHA CORP", source="x", facts=more)
+    cs = Facts(conn).concepts("ALP")
+    cash = [c.name for c in tablerag.rank_concepts(cs, "cash and cash equivalents")]
+    assert "us-gaap:CashCashEquivalentsPeriodIncreaseDecrease" not in cash and cash[0] == "us-gaap:CashAndCashEquivalentsAtCarryingValue"
+    equity = [c.name for c in tablerag.rank_concepts(cs, "stockholders equity")]
+    assert equity[0] == "us-gaap:StockholdersEquity" and "us-gaap:LiabilitiesAndStockholdersEquity" not in equity
+
+
+def test_the_sanity_check_refuses_equity_that_equals_total_assets(tmp_path):
+    more = FACTS + [fact("us-gaap:LiabilitiesAndStockholdersEquity", 5000e6, "2025-09-30", label="Total equity")]
+    conn = store.connect(tmp_path / "e.db")
+    store.add_filing(conn, accession="0000000001-25-000001", cik="1", ticker="ALP", company="ALPHA CORP", source="x", facts=more)
+    f = Facts(conn)
+    reply, trace = ask(f, "Alpha's stockholders equity?", {"kind": "lookup", "items": ["stockholders equity"], "period": "latest"},
+                       "LiabilitiesAndStockholdersEquity")
+    assert reply["answerable"] is False
+
+
+class Flip:
+    """A model whose pick depends on the order of the options: it always says option 1."""
+    def complete(self, system, user):
+        return json.dumps({"choice": 1})
+
+
+def _concept(name, value, label):
+    c = tablerag.Concept(name)
+    c.series = {"2025-09-30": (value, 1, "A-1", None), "2024-09-30": (value / 2, 2, "A-1", None)}
+    c.labels[label] += 1
+    return c
+
+
+def test_picks_that_disagree_by_position_are_accepted_when_they_are_the_same_figure_or_normalise_to_it():
+    a = _concept("us-gaap:NetIncomeLoss", 100.0, "Net income")
+    b = _concept("us-gaap:ProfitLoss", 100.0, "Net income")           # same numbers: either answer is the same answer
+    assert tablerag.choose(Flip(), "q", "net income", [a, b]) is a
+    c = _concept("us-gaap:ProfitLoss", 120.0, "Net income including minority")      # a different figure: the position decided
+    assert tablerag.choose(Flip(), "q", "net income", [a, c]) is None
+    concepts = {"us-gaap:NetIncomeLoss": a, "us-gaap:ProfitLoss": c}
+    assert tablerag.choose(Flip(), "q", "net income", [a, c],
+                           normalize=lambda x: tablerag.prefer_parent(concepts, x, "q", "net income")) is a

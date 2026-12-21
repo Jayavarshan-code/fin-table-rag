@@ -74,6 +74,8 @@ class Concept:
     titles: Counter = field(default_factory=Counter)
     series: dict = field(default_factory=dict)   # period end -> (value, fact id, accession, period start)
     occurrences: int = 0
+    primary: bool = False    # appears in a table that holds several headline figures together: a primary statement
+    kind: str = ""          # instant (a balance at a date) or duration (a flow over a year)
 
 
 def _is_year(start: str | None, end: str) -> bool:
@@ -83,6 +85,15 @@ def _is_year(start: str | None, end: str) -> bool:
 def _accession_key(acc: str) -> tuple:
     parts = acc.split("-")
     return (parts[1], parts[2]) if len(parts) == 3 else (acc,)
+
+
+HEADLINE = {"us-gaap:Assets", "us-gaap:Liabilities", "us-gaap:LiabilitiesAndStockholdersEquity", "us-gaap:StockholdersEquity",
+            "us-gaap:StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest", "us-gaap:Revenues",
+            "us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax", "us-gaap:RevenueFromContractWithCustomerIncludingAssessedTax",
+            "us-gaap:NetIncomeLoss", "us-gaap:ProfitLoss", "us-gaap:OperatingIncomeLoss", "us-gaap:GrossProfit",
+            "us-gaap:NetCashProvidedByUsedInOperatingActivities", "us-gaap:NetCashProvidedByUsedInInvestingActivities",
+            "us-gaap:NetCashProvidedByUsedInFinancingActivities", "us-gaap:CashAndCashEquivalentsAtCarryingValue",
+            "us-gaap:IncomeTaxExpenseBenefit", "us-gaap:AssetsCurrent", "us-gaap:LiabilitiesCurrent"}
 
 
 class Facts:
@@ -105,6 +116,7 @@ class Facts:
             if kind == "duration" and not _is_year(start, end):
                 continue
             c = out.setdefault(concept, Concept(concept))
+            c.kind = kind
             c.occurrences += occ
             old = c.series.get(end)
             if old is None or _accession_key(acc) > _accession_key(old[2]):
@@ -119,6 +131,19 @@ class Facts:
                     c.labels[label] += n
                 if title:
                     c.titles[title] += n
+        # a table holding several headline figures together (assets, liabilities, equity, revenue, net income ...) is a primary
+        # statement, whatever the title extraction made of its heading
+        tables: dict[tuple, set] = defaultdict(set)
+        for acc, idx, concept in self.conn.execute(
+                "SELECT f.accession, f.table_index, f.concept FROM facts f JOIN filings g USING(accession)"
+                " WHERE g.ticker = ? AND f.has_dimensions = 0 AND f.unit = 'iso4217:USD' AND f.table_index IS NOT NULL"
+                " GROUP BY f.accession, f.table_index, f.concept", (ticker,)):
+            tables[(acc, idx)].add(concept)
+        for members in tables.values():
+            if len(members & HEADLINE) >= 3:
+                for concept in members:
+                    if concept in out:
+                        out[concept].primary = True
         self._cache[ticker] = out
         return out
 
@@ -178,8 +203,61 @@ def _extra(q: set[str], t: set[str]) -> float:
     return sum(LIGHT.get(w, 1.0) for w in t - own)
 
 
+PRIMARY_RE = re.compile(r"statements? of (operations|income|earnings|comprehensive income|cash flows|financial (position|condition)|"
+                        r"consolidated)|balance sheets?|income statements?", re.I)
+BALANCE_WORDS = ("asset", "liabilit", "equity", "stockholder", "shareholder", "shareowner", "equivalent", "inventor", "receivable")
+FLOW_WORDS = ("revenue", "sale", "income", "profit", "earning", "expense", "provided", "activit", "cost")
+ALWAYS_FORBID = ("increase", "decrease", "change", "disclosure", "fair", "percentage", "adjustment", "deferred")
+FAMILY_FORBID = {                     # words in a concept's NAME that say it is a different figure than the family asked for
+    "equity": ("liabilit",), "assets": ("current", "noncurrent", "liabilit"), "liabilities": ("equity", "current", "noncurrent"),
+    "net income": ("before", "continuing", "common", "basic", "diluted", "available", "comprehensive"),
+    "revenue": ("cost", "remaining", "unearned", "growth"),
+}
+
+
+def _has(words: set[str], prefix: str) -> bool:
+    return any(w.startswith(prefix) for w in words)
+
+
+def item_kind(phrase: str) -> str | None:
+    """'instant' for a balance-sheet item (assets, equity, cash balance), 'duration' for a flow (income, revenue, cash from operations)."""
+    q = tokens(phrase)
+    if any(_has(q, w) for w in FLOW_WORDS):
+        return "duration"
+    return "instant" if any(_has(q, w) for w in BALANCE_WORDS) else None
+
+
+def item_family(phrase: str) -> str | None:
+    q = tokens(phrase)
+    if _has(q, "equity") or _has(q, "stockholder") or _has(q, "shareholder"):
+        return "equity"
+    if _has(q, "asset") and not _has(q, "current"):
+        return "assets"
+    if _has(q, "liabilit") and not _has(q, "current"):
+        return "liabilities"
+    if "income" in q and "net" in q and not _has(q, "operating"):
+        return "net income"
+    if _has(q, "revenue") or "sale" in q:
+        return "revenue"
+    return None
+
+
+def forbidden(c: Concept, phrase: str) -> bool:
+    """True if the concept's name says it is something else than what was asked (a change in cash for a cash balance,
+    liabilities-and-equity for equity, current assets for total assets)."""
+    q, name = tokens(phrase), tokens(c.name.split(":")[-1])
+    words = ALWAYS_FORBID + FAMILY_FORBID.get(item_family(phrase) or "", ())
+    return any(_has(name, w) and not _has(q, w) for w in words)
+
+
+def primary_share(c: Concept) -> bool:
+    return c.primary
+
+
 def rank_concepts(concepts: dict[str, Concept], phrase: str, n: int = TOP_N) -> list[Concept]:
-    """The concepts whose name and row labels best cover the line item's words; headline figures print in many tables."""
+    """The concepts whose name and row labels best cover the line item's words; headline figures print in many tables,
+    in the primary statements. Balances are never offered for a flow and the other way round, and a concept whose name
+    says it is a different figure is dropped (unless nothing else is left)."""
     q = tokens(phrase)
     if not q:
         return []
@@ -195,9 +273,16 @@ def rank_concepts(concepts: dict[str, Concept], phrase: str, n: int = TOP_N) -> 
         s = max(cover - 0.06 * _extra(q, name_t), best_label)
         if cover == 0 and best_label <= 0:
             continue
-        scored.append((s + 0.03 * math.log1p(c.occurrences), c))
+        scored.append((s + 0.03 * math.log1p(c.occurrences) + (0.25 if primary_share(c) else 0.0), c))
     scored.sort(key=lambda t: -t[0])
-    return [c for _, c in scored[:n]]
+    ranked = [c for _, c in scored]
+    wanted = item_kind(phrase)
+    for keep in (lambda c: (wanted is None or c.kind == wanted) and not forbidden(c, phrase),
+                 lambda c: wanted is None or c.kind == wanted):          # soft: fall back if the strict filter empties the list
+        kept = [c for c in ranked if keep(c)]
+        if kept:
+            return kept[:n]
+    return ranked[:n]
 
 
 def exact_label_matches(cands: list[Concept], phrase: str) -> list[Concept]:
@@ -224,9 +309,20 @@ PARENT_ONLY = {
 MINORITY_RE = re.compile(r"noncontrolling|non-controlling|minority|consolidated and affiliated|including", re.I)
 
 
-def prefer_parent(concepts: dict[str, Concept], pick: Concept, question: str) -> Concept:
+VARIANT_RE = re.compile(r"IncludingPortionAttributableTo|IncludingNoncontrolling|AvailableToCommon|ContinuingOperations$|"
+                        r"IncludingPreferred", re.I)
+PARENT_BY_FAMILY = {"net income": "us-gaap:NetIncomeLoss", "equity": "us-gaap:StockholdersEquity"}
+
+
+def prefer_parent(concepts: dict[str, Concept], pick: Concept, question: str, phrase: str = "") -> Concept:
+    """The parent company's figure instead of a variant (including minority interests, after preferred dividends, continuing
+    operations only), unless the question asks for the variant."""
+    if MINORITY_RE.search(question):
+        return pick
     sibling = concepts.get(PARENT_ONLY.get(pick.name, ""))
-    return sibling if sibling is not None and sibling.series and not MINORITY_RE.search(question) else pick
+    if sibling is None and VARIANT_RE.search(pick.name.split(":")[-1]):
+        sibling = concepts.get(PARENT_BY_FAMILY.get(item_family(phrase) or "", ""))
+    return sibling if sibling is not None and sibling.series and sibling is not pick else pick
 
 
 def grounded(c: Concept, phrase: str) -> bool:
@@ -238,11 +334,15 @@ def grounded(c: Concept, phrase: str) -> bool:
     return all(w in seen or SYNONYMS.get(w, set()) & seen for w in tokens(phrase) - set(LIGHT))
 
 
+SHOWN = 8       # options the model sees; the candidate list itself can be longer
+
+
 def describe(i: int, c: Concept) -> str:
-    end = max(c.series)
+    ends = sorted(c.series, reverse=True)
     labels = "; ".join(f'"{l}"' for l, _ in c.labels.most_common(3)) or "(no row label)"
-    titles = "; ".join(t for t, _ in c.titles.most_common(1))
-    return f"{i}. {c.name} | row labels: {labels} | table: {titles[:70] or 'n/a'} | {dollars(c.series[end][0])} at {end}"
+    values = f"{dollars(c.series[ends[0]][0])} at {ends[0]}" + (f", {dollars(c.series[ends[1]][0])} at {ends[1]}" if len(ends) > 1 else "")
+    where = "in a primary financial statement" if c.primary else "only in notes or other tables"
+    return f"{i}. {c.name} | row labels: {labels} | {where} | {values}"
 
 
 # ----------------------------------------------------------------------------- the model's two small jobs
@@ -288,13 +388,35 @@ def make_plan(chat, question: str) -> dict | None:
     return plan if len(plan["items"]) >= need else None
 
 
-def choose(chat, question: str, phrase: str, cands: list[Concept]) -> Concept | None:
+def _ask(chat, question: str, phrase: str, cands: list[Concept]) -> Concept | None:
     options = "\n".join(describe(i, c) for i, c in enumerate(cands, start=1))
     reply = _json(chat.complete(CHOOSE_SYSTEM, f"Question: {question}\nLine item wanted: {phrase}\n\nOptions:\n{options}"))
     pick = reply.get("choice") if reply else None
     if isinstance(pick, str) and pick.strip().isdigit():
         pick = int(pick)
     return cands[pick - 1] if isinstance(pick, int) and not isinstance(pick, bool) and 1 <= pick <= len(cands) else None
+
+
+def same_figures(a: Concept, b: Concept) -> bool:
+    """Two concepts that report the same numbers for the periods they share (net income vs profit, when there is no minority
+    interest): whichever is chosen, the answer is the same."""
+    shared = sorted(set(a.series) & set(b.series), reverse=True)[:2]
+    return bool(shared) and all(a.series[e][0] == b.series[e][0] for e in shared)
+
+
+def choose(chat, question: str, phrase: str, cands: list[Concept], *, check: bool = True, normalize=None) -> Concept | None:
+    """The model's pick. With check, it is asked again with the options in the opposite order and the pick stands only if both
+    orders agree (a model that follows position rather than meaning shows up as a disagreement, and becomes a refusal).
+    Picks agree after normalize (the parent-only rule) or when they report the same figures."""
+    cands = cands[:SHOWN]
+    first = _ask(chat, question, phrase, cands)
+    if first is None or not check:
+        return first
+    second = _ask(chat, question, phrase, cands[::-1])
+    if second is None:
+        return None
+    a, b = (normalize(first), normalize(second)) if normalize else (first, second)
+    return a if (a is b or same_figures(a, b)) else None
 
 
 # ----------------------------------------------------------------------------- periods, values, answer
@@ -383,6 +505,29 @@ def verify(facts: Facts, ticker: str, plan: dict, reply: dict) -> list[str]:
     return problems
 
 
+def sanity(concepts: dict[str, Concept], plan: dict, chosen: list[Concept], reply: dict) -> str | None:
+    """Accounting identities that need no answer key: a wrong line item usually breaks one of them."""
+    if plan["kind"] == "ratio" or not reply.get("evidence"):
+        return None
+    end, value = reply["evidence"][0]["period_end"], reply["value_usd"]
+
+    def at(name: str):
+        c = concepts.get(name)
+        return c.series[end][0] if c is not None and end in c.series else None
+
+    family, assets, equity = item_family(plan["items"][0]), at("us-gaap:Assets"), at("us-gaap:StockholdersEquity")
+    revenue = at("us-gaap:Revenues") or at("us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax")
+    if family == "equity" and assets is not None and value >= assets:
+        return "equity is not below total assets"
+    if family == "assets" and ((equity is not None and value < equity) or (at("us-gaap:CashAndCashEquivalentsAtCarryingValue") or 0) > value):
+        return "total assets are below equity or cash"
+    if item_kind(plan["items"][0]) == "instant" and "cash" in tokens(plan["items"][0]) and assets is not None and value > assets:
+        return "cash is above total assets"
+    if family == "net income" and revenue is not None and revenue > 0 and value > revenue:
+        return "net income is above revenue"
+    return None
+
+
 def sentence(plan: dict, reply: dict, company: str) -> str:
     ev = reply["evidence"]
     if plan["kind"] == "ratio":
@@ -390,7 +535,11 @@ def sentence(plan: dict, reply: dict, company: str) -> str:
     s = f"{company}: {plan['items'][0]} was {dollars(reply['value_usd'])} for the period ended {ev[0]['period_end']}"
     if plan["kind"] == "change":
         s += f", versus {dollars(reply['previous_value_usd'])} at {ev[1]['period_end']} ({reply['percent_change']:+.2f}%)"
-    return s + "."
+    s += "."
+    if reply.get("alternatives"):
+        s += " Another figure is reported under the same name: " + "; ".join(
+            f"{a['concept'].split(':')[-1]} {dollars(a['value_usd'])}" for a in reply["alternatives"]) + "."
+    return s
 
 
 FUTURE_RE = re.compile(r"\b(will|would|forecast|projected?|expected to be|going to)\b", re.I)
@@ -414,15 +563,16 @@ def refuse(reason: str, trace: dict) -> tuple[dict, dict]:
     return {"answerable": False, "value_usd": None, "quote": reason}, trace
 
 
-def answer(question: str, facts: Facts, chat) -> tuple[dict, dict]:
-    """(reply in the baseline's JSON shape plus evidence, trace of what each step decided)."""
+def answer(question: str, facts: Facts, chat, *, replay_plan: dict | None = None, check: bool = True) -> tuple[dict, dict]:
+    """(reply in the baseline's JSON shape plus evidence, trace of what each step decided). replay_plan reuses a stored plan
+    (the plan call is deterministic at temperature 0), so a re-run repeats only the steps that changed."""
     trace: dict = {}
     company = resolve_company(facts, question)
     if company is None:
         return refuse("the question does not name one of the companies in the filings", trace)
     ticker, name = company
     trace["ticker"] = ticker
-    plan = make_plan(chat, question)
+    plan = replay_plan if replay_plan is not None else make_plan(chat, question)
     trace["plan"] = plan
     if plan is None:
         return refuse("could not understand the question", trace)
@@ -439,14 +589,17 @@ def answer(question: str, facts: Facts, chat) -> tuple[dict, dict]:
             pick = exact[0]
             trace.setdefault("auto_picked", []).append(pick.name)
         else:
-            pick = choose(chat, question, phrase, cands) if cands else None
+            pick = (choose(chat, question, phrase, cands, check=check,
+                           normalize=lambda c: prefer_parent(concepts, c, question, phrase)) if cands else None)
+            if pick is None and cands:
+                trace.setdefault("unsure", []).append(phrase)
         if pick is None:
             trace["candidates"] = shown
             return refuse(f"no reported figure is exactly '{phrase}'", trace)
         if not grounded(pick, phrase):
             trace["candidates"] = shown
             return refuse(f"no reported figure is exactly '{phrase}'", trace)
-        better = prefer_parent(concepts, pick, question)
+        better = prefer_parent(concepts, pick, question, phrase)
         if better is not pick:
             trace.setdefault("parent_only", []).append(f"{pick.name} -> {better.name}")
         chosen.append(better)
@@ -454,9 +607,18 @@ def answer(question: str, facts: Facts, chat) -> tuple[dict, dict]:
     reply, why = build_reply(facts, ticker, plan, question, chosen)
     if why:
         return refuse(why, trace)
+    broken = sanity(concepts, plan, chosen, reply)
+    if broken:
+        return refuse("sanity check failed: " + broken, trace)
     problems = verify(facts, ticker, plan, reply)
     if problems:
         return refuse("verification failed: " + "; ".join(problems), trace)
+    if plan["kind"] != "ratio":      # another figure printed under the same name, with a different value: say so
+        end = reply["evidence"][0]["period_end"]
+        others = [(c.name, c.series[end][0]) for c in exact_label_matches(cands, plan["items"][0])
+                  if c is not chosen[0] and end in c.series and abs(c.series[end][0] - reply["value_usd"]) > 5e-4 * abs(reply["value_usd"])]
+        if others:
+            reply["alternatives"] = [{"concept": n, "value_usd": v} for n, v in others[:2]]
     reply["quote"] = sentence(plan, reply, name)
     trace["verified"] = True
     return reply, trace
@@ -464,7 +626,7 @@ def answer(question: str, facts: Facts, chat) -> tuple[dict, dict]:
 
 # ----------------------------------------------------------------------------- run, report, recall
 
-def run(questions: list[dict], facts: Facts, chat, out_path: Path, say=print) -> None:
+def run(questions: list[dict], facts: Facts, chat, out_path: Path, say=print, *, replay: dict | None = None, check: bool = True) -> None:
     done = set()
     if out_path.exists():
         done = {json.loads(line)["id"] for line in out_path.read_text(encoding="utf-8").splitlines() if line.strip()}
@@ -474,7 +636,7 @@ def run(questions: list[dict], facts: Facts, chat, out_path: Path, say=print) ->
         for q in todo:
             started = time.time()
             try:
-                reply, trace = answer(q["question"], facts, chat)
+                reply, trace = answer(q["question"], facts, chat, replay_plan=(replay or {}).get(q["id"]), check=check)
                 error = None
             except OllamaError as exc:
                 reply, trace, error = None, {}, str(exc)
@@ -525,6 +687,8 @@ def main(argv=None) -> int:
     r.add_argument("--db", help="a SQLite file; by default Postgres (FIN_DATABASE_URL) or data/facts.db")
     r.add_argument("--out", default="data/tablerag.jsonl")
     r.add_argument("--limit", type=int)
+    r.add_argument("--replay", nargs="*", default=[], help="earlier result files whose stored plans are reused (skips the plan call)")
+    r.add_argument("--no-check", action="store_true", help="do not re-ask the model with the options reversed")
     p = sub.add_parser("report")
     p.add_argument("--out", default="data/tablerag.jsonl")
     c = sub.add_parser("recall")
@@ -542,7 +706,13 @@ def main(argv=None) -> int:
     if args.limit:
         questions = questions[:args.limit]
     try:
-        run(questions, facts, Chat(), Path(args.out))
+        replay = {}
+        for path in args.replay:
+            for line in Path(path).read_text(encoding="utf-8").splitlines():
+                row = json.loads(line) if line.strip() else None
+                if row and (row.get("trace") or {}).get("plan"):
+                    replay[row["id"]] = row["trace"]["plan"]
+        run(questions, facts, Chat(), Path(args.out), replay=replay, check=not args.no_check)
     except OllamaError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
