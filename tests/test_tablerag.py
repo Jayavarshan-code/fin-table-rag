@@ -126,3 +126,20 @@ def test_net_income_means_the_parents_figure_unless_minority_interests_are_menti
     plan = {"kind": "lookup", "items": ["net income"], "period": "latest"}
     assert ask(f, "Alpha's net income?", plan, "ProfitLoss")[0]["value_usd"] == 90e6
     assert ask(f, "Alpha's net income including noncontrolling interests?", plan, "ProfitLoss")[0]["value_usd"] == 100e6
+
+
+def test_two_companies_sharing_a_first_word_are_told_apart(tmp_path):
+    conn = store.connect(tmp_path / "c.db")
+    for acc, ticker, name in (("A-1", "AMT", "AMERICAN TOWER CORP /MA/"), ("A-2", "AXP", "AMERICAN EXPRESS CO"), ("A-3", "JPM", "JPMORGAN CHASE & CO")):
+        store.add_filing(conn, accession=acc, cik="1", ticker=ticker, company=name, source="x", facts=FACTS[:1])
+    f = Facts(conn)
+    assert tablerag.resolve_company(f, "What was American Tower Corp /Ma/'s revenue?")[0] == "AMT"
+    assert tablerag.resolve_company(f, "What was American Express's revenue?")[0] == "AXP"
+    assert tablerag.resolve_company(f, "What was JPMorgan's net income?")[0] == "JPM"
+    assert tablerag.resolve_company(f, "What was American's revenue?") is None
+
+
+def test_a_figure_that_lacks_a_word_of_the_line_item_is_not_accepted(facts):
+    plan = {"kind": "lookup", "items": ["gross profit"], "period": "latest"}
+    assert ask(facts, "Alpha's gross profit?", plan, "ProfitLoss")[1]["refusal"] == "no reported figure is exactly 'gross profit'"
+    assert tablerag.grounded(facts.concepts("ALP")["us-gaap:Revenues"], "revenue")

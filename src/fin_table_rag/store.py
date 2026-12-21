@@ -1,6 +1,7 @@
-"""A small SQLite fact store: one row per tagged number, with its filing, period, unit and place in the document.
+"""The fact store: one row per tagged number, with its filing, period, unit and place in the document.
 
-SQLite on purpose: no server to run, one file, and the store is rebuilt from the raw filings at any time."""
+Postgres is the main store (see db.py); the same schema also runs on SQLite, which the unit tests and a first look use. Either
+can be rebuilt from the raw filings at any time."""
 
 from __future__ import annotations
 
@@ -25,8 +26,35 @@ CREATE TABLE IF NOT EXISTS unique_facts (
   period_kind TEXT NOT NULL, period_start TEXT, period_end TEXT, dimensions TEXT NOT NULL, has_dimensions INTEGER NOT NULL,
   occurrences INTEGER NOT NULL, row_labels TEXT, table_titles TEXT);
 CREATE INDEX IF NOT EXISTS unique_by_concept ON unique_facts(accession, concept);
+CREATE INDEX IF NOT EXISTS unique_by_name ON unique_facts(concept, accession);
 CREATE INDEX IF NOT EXISTS facts_by_label ON facts(accession, row_label);
 """
+
+SCHEMA_PG = """
+CREATE TABLE IF NOT EXISTS filings (
+  accession TEXT PRIMARY KEY, cik TEXT NOT NULL, ticker TEXT, company TEXT, source TEXT NOT NULL, fact_count INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS filings_by_ticker ON filings(ticker);
+CREATE TABLE IF NOT EXISTS facts (
+  id BIGSERIAL PRIMARY KEY, accession TEXT NOT NULL REFERENCES filings(accession), element_id TEXT NOT NULL,
+  concept TEXT NOT NULL, value DOUBLE PRECISION NOT NULL, printed TEXT NOT NULL, scale INTEGER NOT NULL, decimals TEXT, unit TEXT NOT NULL,
+  period_kind TEXT NOT NULL, period_start TEXT, period_end TEXT, dimensions TEXT NOT NULL, has_dimensions INTEGER NOT NULL,
+  table_index INTEGER, row_label TEXT, table_title TEXT);
+CREATE INDEX IF NOT EXISTS facts_by_concept ON facts(accession, concept);
+CREATE TABLE IF NOT EXISTS unique_facts (
+  id BIGINT PRIMARY KEY, accession TEXT NOT NULL, concept TEXT NOT NULL, value DOUBLE PRECISION NOT NULL, scale INTEGER NOT NULL,
+  unit TEXT NOT NULL, period_kind TEXT NOT NULL, period_start TEXT, period_end TEXT, dimensions TEXT NOT NULL,
+  has_dimensions INTEGER NOT NULL, occurrences INTEGER NOT NULL, row_labels TEXT, table_titles TEXT);
+CREATE INDEX IF NOT EXISTS unique_by_concept ON unique_facts(accession, concept);
+CREATE INDEX IF NOT EXISTS unique_by_name ON unique_facts(concept, accession)
+"""
+
+
+def init_schema(conn) -> None:
+    """Create the tables if they are missing (either database)."""
+    if getattr(conn, "dialect", "sqlite") == "postgres":
+        conn.executescript(SCHEMA_PG)
+    else:
+        conn.executescript(SCHEMA)
 
 
 def connect(path: str | Path) -> sqlite3.Connection:
@@ -36,7 +64,7 @@ def connect(path: str | Path) -> sqlite3.Connection:
     return conn
 
 
-def add_filing(conn: sqlite3.Connection, *, accession: str, cik: str, ticker: str | None, company: str | None,
+def add_filing(conn, *, accession: str, cik: str, ticker: str | None, company: str | None,
                source: str, facts: Iterable[Fact]) -> int:
     """Replace this filing's facts. Returns how many were stored."""
     facts = list(facts)
@@ -54,8 +82,10 @@ def add_filing(conn: sqlite3.Connection, *, accession: str, cik: str, ticker: st
     conn.execute("""INSERT INTO unique_facts (id, accession, concept, value, scale, unit, period_kind, period_start, period_end, dimensions,
         has_dimensions, occurrences, row_labels, table_titles)
         SELECT MIN(id), accession, concept, value, MIN(scale), unit, period_kind, period_start, period_end, dimensions, has_dimensions,
-               COUNT(*), GROUP_CONCAT(DISTINCT row_label), GROUP_CONCAT(DISTINCT table_title)
+               COUNT(*), {concat}(DISTINCT row_label{sep}), {concat}(DISTINCT table_title{sep})
         FROM facts WHERE accession = ?
-        GROUP BY accession, concept, value, unit, period_kind, period_start, period_end, dimensions""", (accession,))
+        GROUP BY accession, concept, value, unit, period_kind, period_start, period_end, dimensions, has_dimensions""".format(
+        concat="STRING_AGG" if getattr(conn, "dialect", "sqlite") == "postgres" else "GROUP_CONCAT",
+        sep=", ','" if getattr(conn, "dialect", "sqlite") == "postgres" else ""), (accession,))
     conn.commit()
     return len(facts)

@@ -33,12 +33,12 @@ def show_table_aware(question: str, facts: Facts, chat) -> None:
 
 
 def show_baseline(question: str, facts: Facts, chat) -> None:
-    from .baseline import SYSTEM, Index, build_prompt, parse_reply
+    from .baseline import SYSTEM, build_prompt, make_index, parse_reply
     from .tablerag import resolve_company
     print("\nPLAIN TEXT-CHUNK RAG (baseline)")
     company = resolve_company(facts, question)
     embedder = Embedder()
-    index = Index(facts.conn, embedder, say=lambda *_: None)
+    index = make_index(facts.conn, embedder, say=lambda *_: None)
     passages = index.search(company[0] if company else "", embedder.queries([question])[0], 6)
     reply = parse_reply(chat.complete(SYSTEM, build_prompt(question, passages)))
     if not reply:
@@ -53,10 +53,12 @@ def show_baseline(question: str, facts: Facts, chat) -> None:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("question")
-    ap.add_argument("--db", default="data/facts.db")
+    ap.add_argument("--db", help="a SQLite file; by default Postgres (FIN_DATABASE_URL) or data/facts.db")
     ap.add_argument("--compare", action="store_true")
     args = ap.parse_args(argv)
-    facts, chat = Facts(sqlite3.connect(args.db)), Chat()
+    from . import db
+    facts = Facts(db.facts_connection(args.db))
+    chat = Chat()
     print(f"Q: {args.question}\n")
     try:
         show_table_aware(args.question, facts, chat)

@@ -8,7 +8,7 @@ import os
 import sys
 from pathlib import Path
 
-from . import store
+from . import db, store
 from .ixbrl import parse_filing
 
 DEFAULT_RAW = Path(os.environ.get("FIN_RAW_DIR", r"C:\Users\varshan\sec-risk-diff\data\raw"))
@@ -27,12 +27,20 @@ def company_dirs(raw: Path) -> dict[str, tuple[Path, dict]]:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--raw", default=str(DEFAULT_RAW))
-    ap.add_argument("--db", default="data/facts.db")
+    ap.add_argument("--db", help="a SQLite file; by default Postgres (FIN_DATABASE_URL) or data/facts.db")
     ap.add_argument("--tickers", nargs="*", default=DEFAULT_TICKERS)
+    ap.add_argument("--all", action="store_true", help="every company in the raw folder, not just the default 12")
     args = ap.parse_args(argv)
     raw = Path(args.raw)
     companies = company_dirs(raw)
-    conn = store.connect(args.db)
+    if args.all:
+        # one ticker per company: a company lists several symbols (GS, GS-PC, GS-PD for its preferred shares), and parsing a
+        # filing under each would relabel it with the last one. Prefer a plain symbol, else the first listed.
+        by_folder: dict[str, list[str]] = {}
+        for t, (folder, _) in companies.items():
+            by_folder.setdefault(folder.name, []).append(t)
+        args.tickers = sorted(min(ts, key=lambda t: ("-" in t, len(t), t)) for ts in by_folder.values())
+    conn = db.facts_connection(args.db)
     total = 0
     for ticker in args.tickers:
         if ticker.upper() not in companies:

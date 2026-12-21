@@ -39,27 +39,24 @@ CREATE INDEX IF NOT EXISTS fin_chunks_embedding ON fin_chunks USING hnsw (embedd
 
 
 def database_url(env_file: str | Path = ".env") -> str:
-    url = os.environ.get("FIN_DATABASE_URL")
-    if not url and Path(env_file).exists():
-        for line in Path(env_file).read_text(encoding="utf-8").splitlines():
-            if line.startswith("FIN_DATABASE_URL="):
-                url = line.split("=", 1)[1].strip()
+    from . import db
+    db.load_env(env_file)
+    url = db.url()
     if not url:
         raise RuntimeError("FIN_DATABASE_URL is not set (environment or .env), e.g. postgresql://user:password@127.0.0.1:5443/fintable")
     return url
 
 
 def connect(url: str | None = None):
-    import psycopg  # imported here so the numpy-only baseline works without the optional dependency
-    from pgvector.psycopg import register_vector
+    """A psycopg connection (autocommit, pgvector types registered) to the Postgres store."""
+    from .db import PgConnection
 
-    conn = psycopg.connect(url or database_url(), autocommit=True)
-    conn.execute("CREATE EXTENSION IF NOT EXISTS vector")  # must exist before the type can be registered
-    register_vector(conn)
-    return conn
+    conn = PgConnection(url or database_url())
+    conn.raw.autocommit = True
+    return conn.raw
 
 
-def filing_chunks(facts_db: sqlite3.Connection) -> dict[str, list[tuple[str, str]]]:
+def filing_chunks(facts_db) -> dict[str, list[tuple[str, str]]]:
     """ticker -> [(accession, chunk text)], the same chunks baseline.Index builds."""
     chunks: dict[str, list[tuple[str, str]]] = {}
     for ticker, accession, source in facts_db.execute("SELECT ticker, accession, source FROM filings ORDER BY ticker, accession"):
@@ -70,7 +67,7 @@ def filing_chunks(facts_db: sqlite3.Connection) -> dict[str, list[tuple[str, str
 class PgIndex:
     """Drop-in for baseline.Index: search(ticker, query_vec, k) -> [(accession, text, cosine similarity)]."""
 
-    def __init__(self, conn, embedder: Embedder, facts_db: sqlite3.Connection, say=print):
+    def __init__(self, conn, embedder: Embedder, facts_db, say=print):
         self.conn = conn
         self.embedder = embedder
         conn.execute(SCHEMA)
@@ -102,7 +99,7 @@ class PgIndex:
         return [(a, t, float(s)) for a, t, s in rows]
 
 
-def check(facts_db: sqlite3.Connection, conn, embedder: Embedder, questions: list[dict], k: int = 6) -> tuple[int, int]:
+def check(facts_db, conn, embedder: Embedder, questions: list[dict], k: int = 6) -> tuple[int, int]:
     """How many questions get the same top-k chunk set from pgvector (HNSW, approximate) as from exact numpy search."""
     from .baseline import Index
 
@@ -122,11 +119,12 @@ def main(argv=None) -> int:
 
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("cmd", choices=["build", "check"])
-    ap.add_argument("--db", default="data/facts.db")
+    ap.add_argument("--db", help="a SQLite file; by default Postgres (FIN_DATABASE_URL) or data/facts.db")
     ap.add_argument("--questions", default="data/questions.json")
     ap.add_argument("--limit", type=int, default=100)
     args = ap.parse_args(argv)
-    facts_db = sqlite3.connect(args.db)
+    from . import db
+    facts_db = db.facts_connection(args.db)
     embedder = Embedder()
     try:
         conn = connect()

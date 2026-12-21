@@ -148,10 +148,11 @@ def main(argv=None) -> int:
     import argparse
     from collections import Counter
     ap = argparse.ArgumentParser(description="generate the answer key from the fact store")
-    ap.add_argument("--db", default="data/facts.db")
+    ap.add_argument("--db", help="a SQLite file; by default Postgres (FIN_DATABASE_URL) or data/facts.db")
     ap.add_argument("--out", default="data/questions.json")
     args = ap.parse_args(argv)
-    qs = generate(sqlite3.connect(args.db))
+    from . import db
+    qs = generate(db.facts_connection(args.db))
     write(qs, args.out)
     print(f"{len(qs)} questions -> {args.out}: " + ", ".join(f"{k} {v}" for k, v in sorted(Counter(q.kind for q in qs).items())))
     scales = Counter(q.scale for q in qs if q.scale is not None)

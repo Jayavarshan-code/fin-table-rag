@@ -21,6 +21,7 @@ from pathlib import Path
 
 import numpy as np
 
+from . import db
 from . import score as scoring
 from .ollama import Chat, Embedder, OllamaError
 from .text import chunk_text, filing_text
@@ -63,6 +64,14 @@ class Index:
         sims = self.vectors[ticker] @ q
         top = np.argsort(-sims)[:k]
         return [(self.chunks[ticker][i][0], self.chunks[ticker][i][1], float(sims[i])) for i in top]
+
+
+def make_index(facts_db, embedder, say=print):
+    """pgvector when Postgres is the store, the in-memory numpy index otherwise."""
+    if getattr(facts_db, "dialect", "sqlite") == "postgres":
+        from .pgstore import PgIndex, connect
+        return PgIndex(connect(), embedder, facts_db, say=say)
+    return Index(facts_db, embedder, say=say)
 
 
 def build_prompt(question: str, passages: list[tuple[str, str, float]]) -> str:
@@ -146,10 +155,11 @@ def main(argv=None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run")
     r.add_argument("--questions", default="data/questions.json")
-    r.add_argument("--db", default="data/facts.db")
+    r.add_argument("--db", help="a SQLite file; by default Postgres (FIN_DATABASE_URL) or data/facts.db")
     r.add_argument("--out", default="data/baseline.jsonl")
     r.add_argument("-k", type=int, default=K)
     r.add_argument("--limit", type=int, help="answer only the first N questions (a quick check)")
+    r.add_argument("--shuffle", type=int, metavar="SEED", help="answer in a fixed random order, so a run stopped early is an unbiased sample")
     p = sub.add_parser("report")
     p.add_argument("--out", default="data/baseline.jsonl")
     args = ap.parse_args(argv)
@@ -157,10 +167,14 @@ def main(argv=None) -> int:
         print(report(Path(args.out)))
         return 0
     questions = json.loads(Path(args.questions).read_text(encoding="utf-8"))["questions"]
+    if args.shuffle is not None:
+        import random
+        random.Random(args.shuffle).shuffle(questions)
     if args.limit:
         questions = questions[:args.limit]
     try:
-        index = Index(sqlite3.connect(args.db), Embedder())
+        facts_db = db.facts_connection(args.db)
+        index = make_index(facts_db, Embedder())
         run(questions, index, Chat(), Path(args.out), k=args.k)
     except OllamaError as exc:
         print(f"error: {exc}", file=sys.stderr)

@@ -94,10 +94,11 @@ def main(argv=None) -> int:
     from collections import Counter
     from .questions import write
     ap = argparse.ArgumentParser(description="the hand-worded question set (answers read from the fact store)")
-    ap.add_argument("--db", default="data/facts.db")
+    ap.add_argument("--db", help="a SQLite file; by default Postgres (FIN_DATABASE_URL) or data/facts.db")
     ap.add_argument("--out", default="data/handset.json")
     args = ap.parse_args(argv)
-    qs = build(sqlite3.connect(args.db))
+    from . import db
+    qs = build(db.facts_connection(args.db))
     write(qs, args.out)
     print(f"{len(qs)} of {len(SPECS)} hand-worded questions -> {args.out}: " + ", ".join(f"{k} {v}" for k, v in sorted(Counter(q.kind for q in qs).items())))
     return 0

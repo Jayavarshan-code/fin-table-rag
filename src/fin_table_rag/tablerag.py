@@ -33,7 +33,7 @@ from .ollama import Chat, OllamaError
 
 TOP_N = 12
 STOP = {"the", "of", "and", "for", "in", "a", "an", "from", "by", "at", "its", "to", "total", "on", "as", "with", "or"}
-NAME_STOP = {"inc", "corp", "co", "corporation", "company", "group", "the", "ltd", "plc", "holdings", "&"}
+NAME_STOP = {"inc", "corp", "co", "corporation", "company", "group", "the", "ltd", "plc", "holdings", "of", "&"}
 MONTHS = {m: i for i, m in enumerate(["january", "february", "march", "april", "may", "june", "july", "august", "september",
                                      "october", "november", "december"], start=1)}
 DATE_RE = re.compile(r"\b(" + "|".join(MONTHS) + r")\s+(\d{1,2}),?\s+(\d{4})\b", re.I)
@@ -133,16 +133,28 @@ class Facts:
         return dict(zip(keys, row))
 
 
+def _name_key(name: str | None) -> list[str]:
+    """The distinctive words of a company name: 'AMERICAN TOWER CORP /MA/' -> ['american', 'tower']."""
+    name = re.sub(r"/[a-z]{2}/", " ", (name or "").lower())            # state-of-incorporation suffixes
+    return [w for w in re.sub(r"[^a-z0-9& ]", " ", name).split() if w not in NAME_STOP]
+
+
 def resolve_company(facts: Facts, question: str) -> tuple[str, str] | None:
-    """The one company the question names, by ticker or by the first distinctive word of its name; None if no match."""
+    """The one company the question names: by ticker, by all the distinctive words of its name, or by the first word when no
+    other company shares it ('Apple', 'JPMorgan'; but 'American' alone is not enough to tell Tower from Express)."""
     low = re.sub(r"[^a-z0-9& ]", " ", question.lower().replace("'s", " ").replace("’s", " "))
     words = set(low.split())
-    hits = []
+    first_words = Counter(_name_key(n)[0] for _, n in facts.companies if _name_key(n))
+    hits = []   # (how many of the name's words the question has, ticker, name)
     for ticker, name in facts.companies:
-        key = [w for w in re.sub(r"[^a-z0-9& ]", " ", (name or "").lower()).split() if w not in NAME_STOP]
-        if re.search(rf"\b{re.escape(ticker)}\b", question) or (key and key[0] in words):
-            hits.append((ticker, name))
-    return hits[0] if len(hits) == 1 else None
+        key = _name_key(name)
+        by_ticker = len(ticker) > 1 and re.search(rf"\b{re.escape(ticker)}\b", question)
+        by_name = key and (set(key) <= words or (first_words[key[0]] == 1 and key[0] in words))
+        if by_ticker or by_name:
+            hits.append((len(set(key) & words) + (10 if by_ticker else 0), ticker, name))
+    hits.sort(reverse=True)
+    # 'Honeywell International Inc' also contains the first word of International Business Machines: the fuller match wins
+    return (hits[0][1], hits[0][2]) if hits and (len(hits) == 1 or hits[0][0] > hits[1][0]) else None
 
 
 # ----------------------------------------------------------------------------- candidates
@@ -215,6 +227,15 @@ MINORITY_RE = re.compile(r"noncontrolling|non-controlling|minority|consolidated 
 def prefer_parent(concepts: dict[str, Concept], pick: Concept, question: str) -> Concept:
     sibling = concepts.get(PARENT_ONLY.get(pick.name, ""))
     return sibling if sibling is not None and sibling.series and not MINORITY_RE.search(question) else pick
+
+
+def grounded(c: Concept, phrase: str) -> bool:
+    """Does the chosen figure carry every word of the requested line item (income = profit, revenue = sales) in its name or a
+    row label? 'Gross profit' is not grounded in OperatingIncomeLoss, however close the two look."""
+    seen = tokens(c.name.split(":")[-1])
+    for label in c.labels:
+        seen |= tokens(label)
+    return all(w in seen or SYNONYMS.get(w, set()) & seen for w in tokens(phrase) - set(LIGHT))
 
 
 def describe(i: int, c: Concept) -> str:
@@ -422,6 +443,9 @@ def answer(question: str, facts: Facts, chat) -> tuple[dict, dict]:
         if pick is None:
             trace["candidates"] = shown
             return refuse(f"no reported figure is exactly '{phrase}'", trace)
+        if not grounded(pick, phrase):
+            trace["candidates"] = shown
+            return refuse(f"no reported figure is exactly '{phrase}'", trace)
         better = prefer_parent(concepts, pick, question)
         if better is not pick:
             trace.setdefault("parent_only", []).append(f"{pick.name} -> {better.name}")
@@ -498,18 +522,19 @@ def main(argv=None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run")
     r.add_argument("--questions", default="data/questions.json")
-    r.add_argument("--db", default="data/facts.db")
+    r.add_argument("--db", help="a SQLite file; by default Postgres (FIN_DATABASE_URL) or data/facts.db")
     r.add_argument("--out", default="data/tablerag.jsonl")
     r.add_argument("--limit", type=int)
     p = sub.add_parser("report")
     p.add_argument("--out", default="data/tablerag.jsonl")
     c = sub.add_parser("recall")
-    c.add_argument("--db", default="data/facts.db")
+    c.add_argument("--db", help="a SQLite file; by default Postgres (FIN_DATABASE_URL) or data/facts.db")
     args = ap.parse_args(argv)
     if args.cmd == "report":
         print(report(Path(args.out)))
         return 0
-    facts = Facts(sqlite3.connect(args.db))
+    from . import db
+    facts = Facts(db.facts_connection(args.db))
     if args.cmd == "recall":
         recall(facts)
         return 0

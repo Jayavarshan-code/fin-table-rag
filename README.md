@@ -24,7 +24,7 @@ TABLE-AWARE
 
 ## Results
 
-Same 12 companies (24 filings), same model, temperature 0. Correct = within the rounding the filing itself prints
+The first table: 12 companies (24 filings), same model, temperature 0. Correct = within the rounding the filing itself prints
 (change questions also need the percent within 0.1 point; margins within 0.1 point). 95% Wilson ranges in brackets.
 
 | | Plain text-chunk RAG | Table-aware |
@@ -49,6 +49,26 @@ rule: "net income" and "equity" mean the parent company's figure unless the ques
 Prologis. Earlier prompt changes (reading "last fiscal year" as the latest year, ignoring the planner's own "future" flag
 because it calls any date past its training "future") were also made after seeing misses on the 35 hand-worded
 questions. The generated questions share one wording template. A fresh set of questions from someone else is the real test.
+
+### Held-out test: 48 more companies
+
+The prompts, rules and candidate ranker were tuned on the first 12 companies. I then added 48 companies from filings already
+downloaded (96 filings, 811 generated questions) and ran the system without tuning on them. Result: **94.6% correct
+(767/811; 95% range 93-96)**, with 0 unit errors and all 82 unanswerable questions refused. By kind: lookup 97%, change 92%,
+margin 87%. Where code picks the line item from an exact row label it is right 98% of the time (500/510); where the model
+chooses it is right 89% (225/253).
+
+The 44 misses: 6 restated prior-year values (the system uses the newest filing's figure, the answer key an older one), 16
+cases where two legitimate figures exist and the system took the other (revenue definitions at Bank of America, American
+Express, Chevron; net income variants at AMD, Oracle, Tesla), 16 clearly wrong line items (equity answered with total
+liabilities, cash balance answered with the change in cash, current assets for total assets), and 6 wrong refusals.
+Two bugs found only at this scale were fixed along the way: company matching used the first word of a name, so "American
+Tower" and "American Express" were both refused; and a figure that lacked a word of the requested item ("gross profit")
+could still be chosen. The held-out numbers above are from after those two fixes. Further tuning on these 48 would make
+them a tuned set too; a clean number needs a third batch of companies.
+
+`python -m fin_table_rag.analysis export` writes every question with its exact answer, the system's answer and the cited
+row to `data/table_aware_review.csv`.
 
 ### What is still wrong
 
@@ -111,7 +131,8 @@ python -m pytest -q                    # 43 tests, no model needed
 ## Known limits
 
 - Only tagged numbers are covered. Tables in the discussion section (MD&A) usually have no tags.
-- 12 companies, 24 filings (two per company, so changes cover one year); only Prologis and Netflix print in thousands.
+- 60 companies, two filings each (so changes cover one year); only Prologis and Netflix print in thousands. Wells Fargo has no
+  parsed facts (its statements are in an exhibit).
 - Company-wide dollar figures only: no per-share values, no segment or breakdown questions yet.
 - Questions are one figure, one change or one margin. No multi-company comparisons or free-text "why".
 - Scoring tolerance is half a unit of the filing's printed scale, which is too loose for per-share values.

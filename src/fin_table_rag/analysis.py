@@ -104,17 +104,79 @@ def verifier(facts: Facts, out_path: Path) -> str:
     return "\n".join(lines)
 
 
+SETS = [("original 12 companies (generated)", "data/questions_12.json", "data/tablerag_before_parent_rule.jsonl", "data/tablerag.jsonl"),
+        ("48 new companies (generated, held out)", "data/questions_new.json", "data/tablerag_new.jsonl", None),
+        ("hand-worded (35)", "data/handset.json", "data/tablerag_hand.jsonl", None)]
+
+
+def _money(x) -> str:
+    return "" if x is None else f"{x:,.0f}"
+
+
+def export(dest: Path) -> int:
+    """One spreadsheet of every question with the exact answer, the system's answer, the verdict and the cited row."""
+    import csv
+
+    header = ["set", "id", "ticker", "company", "kind", "question", "exact_answer", "system_answer", "verdict", "miss_cause",
+              "refusal_reason", "line_item_chosen", "chosen_by", "cited_row_label", "cited_table", "filing", "seconds"]
+    count = 0
+    with dest.open("w", encoding="utf-8-sig", newline="") as fh:
+        out = csv.writer(fh)
+        out.writerow(header)
+        for label, qfile, rfile, alt in SETS:
+            qp = Path(qfile)
+            rp = Path(alt if alt and Path(alt).exists() else rfile)
+            if not qp.exists() or not rp.exists():
+                continue
+            qs = {q["id"]: q for q in json.loads(qp.read_text(encoding="utf-8"))["questions"]}
+            for r in load(rp):
+                q = qs.get(r["id"])
+                if q is None:
+                    continue
+                g, rep, t = q["gold"], r.get("reply") or {}, r.get("trace") or {}
+                if q["kind"] == "unanswerable":
+                    exact = f"refuse ({g.get('reason', '')})"
+                elif q["kind"] == "ratio":
+                    exact = f"{g['value']:.4f} ({100 * g['value']:.2f}%)"
+                elif q["kind"] == "change":
+                    exact = f"{_money(g['value'])} vs {_money(g['previous_value'])}; change {g['percent_change']:+.2f}%"
+                else:
+                    exact = _money(g["value"])
+                if r.get("error"):
+                    system = "ERROR: " + r["error"][:60]
+                elif not rep.get("answerable"):
+                    system = "refused"
+                elif q["kind"] == "ratio":
+                    system = f"{rep['ratio']:.4f}"
+                elif q["kind"] == "change":
+                    system = f"{_money(rep.get('value_usd'))} vs {_money(rep.get('previous_value_usd'))}; change {rep.get('percent_change') or 0:+.2f}%"
+                else:
+                    system = _money(rep.get("value_usd"))
+                cause = classify(q, r)
+                ev = (rep.get("evidence") or [{}])[0]
+                out.writerow([label, r["id"], q["ticker"], q["company"], q["kind"], q["question"], exact, system,
+                              "correct" if r["correct"] else "WRONG", cause or "", t.get("refusal", "") if r["refused"] else "",
+                              "; ".join(t.get("chosen") or []), "code (exact row label)" if t.get("auto_picked") else ("model" if t.get("chosen") else ""),
+                              ev.get("row_label") or "", (ev.get("table_title") or "")[:70], ev.get("accession") or "", r.get("seconds")])
+                count += 1
+    return count
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=["errors", "verifier"])
+    ap.add_argument("cmd", choices=["errors", "verifier", "export"])
+    ap.add_argument("--dest", default="data/table_aware_review.csv")
     ap.add_argument("--questions", default="data/questions.json")
     ap.add_argument("--out", default="data/tablerag.jsonl")
-    ap.add_argument("--db", default="data/facts.db")
+    ap.add_argument("--db", help="a SQLite file; by default Postgres (FIN_DATABASE_URL) or data/facts.db")
     args = ap.parse_args(argv)
-    if args.cmd == "errors":
+    if args.cmd == "export":
+        print(f"{export(Path(args.dest))} questions written to {args.dest}")
+    elif args.cmd == "errors":
         print(errors(Path(args.questions), Path(args.out)))
     else:
-        print(verifier(Facts(sqlite3.connect(args.db)), Path(args.out)))
+        from . import db
+        print(verifier(Facts(db.facts_connection(args.db)), Path(args.out)))
     return 0
 
 
