@@ -111,7 +111,8 @@ class Facts:
         rows = self.conn.execute(
             "SELECT u.id, u.accession, u.concept, u.value, u.period_kind, u.period_start, u.period_end, u.occurrences"
             " FROM unique_facts u JOIN filings f USING(accession)"
-            " WHERE f.ticker = ? AND u.has_dimensions = 0 AND u.unit = 'iso4217:USD' AND u.period_end IS NOT NULL", (ticker,)).fetchall()
+            " WHERE f.ticker = ? AND u.has_dimensions = 0 AND u.unit = 'iso4217:USD' AND u.period_end IS NOT NULL"
+            " ORDER BY u.id", (ticker,)).fetchall()
         for fid, acc, concept, value, kind, start, end, occ in rows:
             if kind == "duration" and not _is_year(start, end):
                 continue

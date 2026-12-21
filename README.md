@@ -67,6 +67,23 @@ Tower" and "American Express" were both refused; and a figure that lacked a word
 could still be chosen. The held-out numbers above are from after those two fixes. Further tuning on these 48 would make
 them a tuned set too; a clean number needs a third batch of companies.
 
+### After the fixes, and a clean third batch
+
+The 16 wrong line items and 16 two-figure cases above led to these changes: candidates are ranked by whether the figure sits in
+a primary statement and by balance-versus-flow kind (a balance question never gets a "change in" item); parent-only figures
+are preferred over "including noncontrolling interest" variants; impossible answers (equity above assets, net income above
+revenue) are refused; the model's choice is asked twice with the options in opposite order, and refused when the two picks
+disagree (unless both resolve to the same figure); and the answer mentions other exact-label figures that differ. I also
+corrected the answer key to use the newest filing's value for restated periods.
+
+- **Tuned sets, rerun:** the 48-company set 94.6% -> about 98% (wrong answers about 38 -> about 6, wrong refusals 9); the first 12
+  companies 98%; the 35 hand-worded questions 91%. These are tuned sets, so they show the fixes work, not how it generalizes.
+- **Clean test, 45 more companies never used for tuning (792 questions): 785 correct, 99.1% (95% range 98-100)**, 0 unit
+  errors, 0 wrong refusals, all 77 unanswerable questions refused. All 7 misses are wrong line items (BlackRock revenue 3,
+  GM 2, Booking equity 1, Thermo Fisher margin 1). Median 2.2 seconds per answer.
+- The consistency check is a trade: it removes confident wrong answers, and at its strictest it raised wrong refusals from
+  6 to 27 on the 48-company set; comparing picks after the parent-only rule brought that back to 9.
+
 `python -m fin_table_rag.analysis export` writes every question with its exact answer, the system's answer and the cited
 row to `data/table_aware_review.csv`.
 
@@ -115,23 +132,30 @@ does not exist). It also accepted all 182 untouched answers.
 ## Pipeline and files
 
 ```
-python -m fin_table_rag.build          # parse the downloaded filings into data/facts.db (SQLite)
+python -m fin_table_rag.fetch --raw data/raw_x --tickers T1 T2   # download the newest two 10-Ks per ticker (SEC User-Agent from env)
+python -m fin_table_rag.build          # parse the downloaded filings into data/facts.db (SQLite), or Postgres if FIN_DATABASE_URL is set
+python -m fin_table_rag.migrate        # copy the SQLite fact files and embedding cache into Postgres (repeatable, nothing re-embedded)
 python -m fin_table_rag.questions      # generate data/questions.json from the tags (exact gold answers)
 python -m fin_table_rag.baseline run   # the plain RAG baseline (needs Ollama: colab/ollama_server.ipynb on a Colab GPU)
 python -m fin_table_rag.tablerag run   # the table-aware system
-python -m pytest -q                    # 43 tests, no model needed
+python -m pytest -q                    # 50 tests, no model needed (the 2 Postgres tests skip unless FIN_DATABASE_URL is set)
 ```
 
 - `ixbrl.py` reads the tags; `store.py` keeps one row per number and one per distinct figure (`unique_facts`).
 - `questions.py` (215 generated) and `handset.py` (35 hand-worded) make the questions; `score.py` scores against exact values.
 - `text.py`, `baseline.py`: the plain text-chunk RAG (2,400-character chunks, top 6 by cosine similarity).
-- `pgstore.py`: optional pgvector copy of the baseline's chunk index (HNSW); its top 6 matched exact search on 100 of 100 questions.
+- **Postgres is the main store** when `FIN_DATABASE_URL` is set (in `.env`; the command-line tools read it): filings, facts,
+  unique facts, the embedding cache (`vector(768)`) and the chunk index live in one pgvector database. `db.py` gives psycopg
+  sqlite3's calling style so queries are written once; with the variable unset everything falls back to the SQLite files in
+  `data/`. Migration of 105 companies (210 filings, 519,581 facts, 20,634 vectors) took 2 minutes; the candidate figures
+  for all 105 companies are identical to SQLite's, and 80 sampled questions gave identical answers on both stores.
+- `pgstore.py`: pgvector copy of the baseline's chunk index (HNSW); its top 6 matched exact search on 100 of 100 questions.
 - Set `OLLAMA_BASE_URL` to the Colab tunnel. Raw filings are read, never changed, from `FIN_RAW_DIR`.
 
 ## Known limits
 
 - Only tagged numbers are covered. Tables in the discussion section (MD&A) usually have no tags.
-- 60 companies, two filings each (so changes cover one year); only Prologis and Netflix print in thousands. Wells Fargo has no
+- 105 companies (60 + 45 added later), two filings each (so changes cover one year); only Prologis and Netflix print in thousands. Wells Fargo has no
   parsed facts (its statements are in an exhibit).
 - Company-wide dollar figures only: no per-share values, no segment or breakdown questions yet.
 - Questions are one figure, one change or one margin. No multi-company comparisons or free-text "why".
