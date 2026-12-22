@@ -60,7 +60,7 @@ class Embedder:
         if self._pg is not None:
             for i in range(0, len(keys), 2000):
                 for key, vec in self._pg.raw.execute("SELECT key, vec FROM embedding_cache WHERE key = ANY(%s)", (keys[i:i + 2000],)):
-                    found[key] = np.asarray(vec, dtype=np.float32)
+                    found[key] = np.asarray(vec.to_numpy() if hasattr(vec, "to_numpy") else vec, dtype=np.float32)
             self._pg.commit()
         else:
             for key in keys:
