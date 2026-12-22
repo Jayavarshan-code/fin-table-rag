@@ -3,7 +3,13 @@
 Numeric questions about SEC filings, answered with the exact figure and the row it came from, using only local models
 (qwen3:8b and nomic-embed-text through Ollama on a free Colab GPU, no paid API).
 
-Plain RAG fails on financial tables: it loses "in millions" and answers 132,175 for $132,175,000,000, picks the wrong
+**99.1% correct (785 of 792) on questions for 45 companies never used in tuning, with 0 unit errors. Plain text-chunk RAG
+scored about 10% on the original 12-company set.** Re-score the clean test yourself from the committed files:
+`python results/check.py` (no GPU, no database).
+
+![The table-aware pipeline: the model plans and sometimes chooses, code does everything else](docs/pipeline.png)
+
+Plain RAG fails on financial tables: it loses "in millions" and answers 61,160 for $61,160,000,000, picks the wrong
 year's column, does the subtraction wrong, and never finds the right table. Modern 10-Ks tag every number in their
 statements (inline XBRL), so code can read each figure exactly. The model only plans the question and picks which
 reported line item is meant; code finds the candidates, reads the dollars, computes changes and margins, and a verifier
@@ -16,7 +22,7 @@ python -m fin_table_rag.demo --compare "What was Microsoft's revenue in its late
 
 ```
 TABLE-AWARE
-  Apple Inc.: net income was $132.18 billion for the period ended 2026-09-26, versus $112.01 billion at 2025-09-27 (+18.00%).
+  Apple Inc.: net income was $132.18 billion for the period ended 2026-09-26, versus $112.01 billion for the period ended 2025-09-27 (+18.00%).
   evidence: us-gaap:NetIncomeLoss = 132,175 (scale 10^6), period ended 2026-09-26
             row "Net income" in table "CONSOLIDATED STATEMENTS OF OPERATIONS", filing 0000320193-26-000026
   verifier: passed (cited facts re-read from the store, numbers recomputed)
@@ -40,6 +46,11 @@ percent within 0.1 point; margins within 0.1 point). Questions are generated fro
 Only the last row estimates how the system generalises. On it: lookup 99%, change 99%, ratio 95%, all 77 unanswerable
 questions refused, 0 unit errors, 0 answerable questions wrongly refused, median 2.2 seconds per answer.
 
+**Check it yourself.** [`results/clean_test/`](results/clean_test/) holds the 792 questions (each with its exact answer, read from
+the filing's own tags) and the system's 792 answers. `python results/check.py` re-scores them with the scoring rules in
+`src/fin_table_rag/score.py` and prints the last row above. [`results/review.csv`](results/review.csv) lists the questions of
+every set with the exact answer, the system's answer, the verdict, the miss cause and the cited row and table.
+
 The plain-RAG baseline has been run only on the original 12 companies: lookup 1 of 92, change 1 of 92, margin 1 of 11,
 18 of 20 unanswerable refused, 57 answers with the right digits and the wrong unit, 83 answerable questions wrongly
 refused, median 6.6 seconds. Counting every wrong-unit answer as right would still give about 30% on lookups and changes,
@@ -49,7 +60,7 @@ wrong periods. **The baseline on the 93 newer companies is not finished**, so th
 
 ## Quick start
 
-Needs Python 3.11 or newer, Docker (for Postgres), and a GPU for the model (a free Colab T4 works).
+Developed and tested on Python 3.12 (`pyproject.toml` allows 3.11 or newer, but 3.11 is untested). Needs Docker for Postgres and a GPU for the model (a free Colab T4 works).
 
 ```
 python -m venv .venv && .venv/Scripts/activate            # or source .venv/bin/activate

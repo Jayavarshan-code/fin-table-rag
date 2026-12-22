@@ -104,9 +104,10 @@ def verifier(facts: Facts, out_path: Path) -> str:
     return "\n".join(lines)
 
 
-SETS = [("original 12 companies (generated)", "data/questions_12.json", "data/tablerag_before_parent_rule.jsonl", "data/tablerag.jsonl"),
-        ("48 new companies (generated, held out)", "data/questions_new.json", "data/tablerag_new.jsonl", None),
-        ("hand-worded (35)", "data/handset.json", "data/tablerag_hand.jsonl", None)]
+SETS = [("original 12 companies (generated; tuned on)", "data/questions_12.json", "data/tablerag_v2.jsonl", None),
+        ("48 companies (generated; held out at first, later tuned on)", "data/questions_new.json", "data/tablerag_new_v2.jsonl", None),
+        ("hand-worded 35 (tuned after seeing misses)", "data/handset.json", "data/tablerag_hand_v2.jsonl", None),
+        ("45 companies (generated; CLEAN TEST, never tuned on)", "data/questions_batch3.json", "data/tablerag_batch3.jsonl", None)]
 
 
 def _money(x) -> str:

@@ -14,7 +14,7 @@ import sqlite3
 import sys
 
 from .ollama import Chat, Embedder, OllamaError
-from .tablerag import Facts, answer, dollars
+from .tablerag import Facts, answer, dollars, when
 
 
 def show_table_aware(question: str, facts: Facts, chat) -> None:
@@ -25,7 +25,7 @@ def show_table_aware(question: str, facts: Facts, chat) -> None:
         return
     print(f"  {reply['quote']}")
     for ev in reply["evidence"]:
-        print(f"  evidence: {ev['concept']} = {ev['printed']} (scale 10^{ev['scale']}), period ended {ev['period_end']}")
+        print(f"  evidence: {ev['concept']} = {ev['printed']} (scale 10^{ev['scale']}), {'period ended' if when(trace['plan']) != 'as of' else 'as of'} {ev['period_end']}")
         print(f"            row \"{ev['row_label']}\" in table \"{(ev['table_title'] or '')[:60]}\", filing {ev['accession']}")
     how = "picked by code (one row printed under exactly this name)" if trace.get("auto_picked") else "picked by the model from the candidates"
     print(f"  line item {how}; plan: {trace['plan']['kind']} of {trace['plan']['items']}")

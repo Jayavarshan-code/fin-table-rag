@@ -529,13 +529,19 @@ def sanity(concepts: dict[str, Concept], plan: dict, chosen: list[Concept], repl
     return None
 
 
+def when(plan: dict) -> str:
+    """A balance-sheet figure is 'as of' a date; a flow (income, cash flow) covers 'the period ended' a date."""
+    return "as of" if item_kind(plan["items"][0]) == "instant" else "for the period ended"
+
+
 def sentence(plan: dict, reply: dict, company: str) -> str:
     ev = reply["evidence"]
     if plan["kind"] == "ratio":
         return f"{company}: {plan['items'][0]} / {plan['items'][1]} = {reply['ratio']:.4f} for the period ended {ev[0]['period_end']}."
-    s = f"{company}: {plan['items'][0]} was {dollars(reply['value_usd'])} for the period ended {ev[0]['period_end']}"
+    w = when(plan)
+    s = f"{company}: {plan['items'][0]} was {dollars(reply['value_usd'])} {w} {ev[0]['period_end']}"
     if plan["kind"] == "change":
-        s += f", versus {dollars(reply['previous_value_usd'])} at {ev[1]['period_end']} ({reply['percent_change']:+.2f}%)"
+        s += f", versus {dollars(reply['previous_value_usd'])} {w} {ev[1]['period_end']} ({reply['percent_change']:+.2f}%)"
     s += "."
     if reply.get("alternatives"):
         s += " Another figure is reported under the same name: " + "; ".join(
